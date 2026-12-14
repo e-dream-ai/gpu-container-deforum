@@ -17,6 +17,10 @@ on:
         default: ""
         type: string
 
+concurrency:
+  group: build-and-push-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -30,7 +34,7 @@ jobs:
 
     steps:
       - name: Free Disk Space
-        uses: jlumbroso/free-disk-space@main
+        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6
         with:
           tool-cache: true
           android: true
@@ -40,13 +44,13 @@ jobs:
           docker-images: true
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -68,22 +72,34 @@ jobs:
             VERSION="${VERSION}-${TAG_SUFFIX}"
           fi
 
+          DEFORUM_COMMIT=$(git ls-remote https://github.com/e-dream-ai/deforum-studio "refs/heads/${DEFORUM_BRANCH}" | cut -f1)
+          if [ -z "$DEFORUM_COMMIT" ]; then
+            echo "Branch ${DEFORUM_BRANCH} was not found in deforum-studio" >&2
+            exit 1
+          fi
+
           echo "deforum_branch=${DEFORUM_BRANCH}" >> $GITHUB_OUTPUT
+          echo "deforum_commit=${DEFORUM_COMMIT}" >> $GITHUB_OUTPUT
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "image_tag=${REGISTRY}/${IMAGE_LOWER}:${VERSION}" >> $GITHUB_OUTPUT
           echo "latest_tag=${REGISTRY}/${IMAGE_LOWER}:latest" >> $GITHUB_OUTPUT
+          echo "cache_ref=${REGISTRY}/${IMAGE_LOWER}:buildcache" >> $GITHUB_OUTPUT
 
       - name: Build and Push Docker Image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
-          file: ./Dockerfile-build
+          file: ./Dockerfile
           build-args: |
-            DEFORUM_BRANCH=${{ steps.meta.outputs.deforum_branch }}
+            DEFORUM_REF=${{ steps.meta.outputs.deforum_commit }}
           push: true
           tags: |
             ${{ steps.meta.outputs.image_tag }}
             ${{ steps.meta.outputs.latest_tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            ai.e-dream.deforum-studio.revision=${{ steps.meta.outputs.deforum_commit }}
           platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ steps.meta.outputs.cache_ref }}
+          cache-to: type=registry,ref=${{ steps.meta.outputs.cache_ref }},mode=max

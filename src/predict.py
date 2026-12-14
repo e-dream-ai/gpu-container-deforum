@@ -1,215 +1,173 @@
-import os
+from __future__ import annotations
+
+import base64
 import json
-import time
 import shutil
-import traceback
-from deforum.shared_storage import models
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Protocol
+
+import cv2
+import numpy as np
+from PIL import Image
+
 from deforum import DeforumAnimationPipeline
+from deforum.utils.constants import config as deforum_config
+
+
+MODEL_FILENAME = "protovisionXLHighFidelity3D_releaseV660Bakedvae.safetensors"
+DEFAULT_PREVIEW_MAX_SIDE = 512
+DEFAULT_PREVIEW_JPEG_QUALITY = 85
+DEFAULT_MAX_FRAMES = 100
+
+FrameCallback = Callable[[dict[str, Any]], None]
+
+
+class ProgressCallback(Protocol):
+    def __call__(self, percent: float, preview: str | None = None) -> None: ...
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    video_path: Path
+    frames_dir: Path | None
+
+    def discard(self) -> None:
+        self.video_path.unlink(missing_ok=True)
+        if self.frames_dir is not None:
+            shutil.rmtree(self.frames_dir, ignore_errors=True)
+
+
+def checkpoint_path() -> Path:
+    path = Path(deforum_config.model_dir) / MODEL_FILENAME
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint missing from the image: {path}")
+    return path
+
+
+def encode_preview(image: object, max_side: int, jpeg_quality: int) -> str | None:
+    if isinstance(image, Image.Image):
+        thumbnail = image.copy()
+        thumbnail.thumbnail((max_side, max_side))
+        buffer = BytesIO()
+        thumbnail.convert("RGB").save(buffer, format="JPEG", quality=jpeg_quality)
+        return base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+    if not isinstance(image, np.ndarray):
+        return None
+
+    height, width = image.shape[:2]
+    if height == 0 or width == 0:
+        return None
+
+    scale = max_side / max(height, width)
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    preview = cv2.resize(image, size, interpolation=interpolation)
+    if preview.ndim == 3 and preview.shape[2] == 3 and preview.dtype == np.uint8:
+        preview = cv2.cvtColor(preview, cv2.COLOR_RGB2BGR)
+
+    encoded, jpeg = cv2.imencode(
+        ".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
+    )
+    if not encoded:
+        return None
+    return base64.b64encode(jpeg.tobytes()).decode("utf-8")
+
+
+def safe_preview(image: object, max_side: int, jpeg_quality: int) -> str | None:
+    try:
+        return encode_preview(image, max_side, jpeg_quality)
+    except Exception as error:
+        print(f"[Run][Warning] Preview generation failed: {error}")
+        return None
+
+
+def frame_callback(
+    params: dict[str, Any], progress_callback: ProgressCallback
+) -> FrameCallback:
+    max_side = int(params.get("preview_max_side", DEFAULT_PREVIEW_MAX_SIDE))
+    jpeg_quality = int(params.get("preview_jpeg_quality", DEFAULT_PREVIEW_JPEG_QUALITY))
+    max_frames = params.get("max_frames", DEFAULT_MAX_FRAMES)
+
+    def on_frame(data: dict[str, Any]) -> None:
+        frame_idx = data.get("frame_idx")
+        if frame_idx is None:
+            return
+        image = data.get("image")
+        if image is None:
+            image = data.get("img")
+        percent = round((frame_idx / max_frames) * 100, 1)
+        preview = None if image is None else safe_preview(image, max_side, jpeg_quality)
+        progress_callback(percent, preview)
+
+    return on_frame
+
+
+def prompts_by_keyframe(params: dict[str, Any]) -> object:
+    prompts = params.get("prompts", {})
+    if not isinstance(prompts, str):
+        return prompts
+    lines = [line for line in prompts.splitlines() if line.strip()]
+    keyframes = [
+        key for key in str(params.get("keyframes", "0")).splitlines() if key.strip()
+    ]
+    return dict(zip(keyframes, lines, strict=False))
+
+
+def frames_dir_of(animation: object) -> Path | None:
+    outdir = getattr(animation, "outdir", None)
+    if not outdir:
+        return None
+    frames_dir = Path(outdir).resolve()
+    if Path(deforum_config.output_dir).resolve() not in frames_dir.parents:
+        return None
+    return frames_dir
 
 
 class Predictor:
-    def __init__(self):
-        self.pipe = None
+    def __init__(self) -> None:
+        self.pipe: Any = None
 
-    def setup(self):
-        total, used, free = shutil.disk_usage("/")
-        print(
-            f"[Init] Disk space total={total//(1024**3)}GB, "
-            f"used={used//(1024**3)}GB, free={free//(1024**3)}GB"
-        )
+    def setup(self) -> None:
+        checkpoint = checkpoint_path()
+        print(f"[Init] Using checkpoint {checkpoint}")
+        pipeline = DeforumAnimationPipeline.from_file(model_path=str(checkpoint))
+        pipeline.keep_models_loaded = True
 
-        cache_vars = [
-            "HF_HOME",
-            "HF_HUB_CACHE",
-            "TRANSFORMERS_CACHE",
-            "HF_DATASETS_CACHE",
-            "DEFORUM_MODEL_ID",
-        ]
-        for var in cache_vars:
-            print(f"[Init] {var} = {os.getenv(var)}")
+        started = time.perf_counter()
+        pipeline.generator.load_model()
+        print(f"[Init] Checkpoint ready in {time.perf_counter() - started:.1f}s")
+        self.pipe = pipeline
 
-        model_id = os.getenv("DEFORUM_MODEL_ID", "125703")
-        model_filename = "protovisionXLHighFidelity3D_releaseV660Bakedvae.safetensors"
+    def predict(
+        self,
+        settings_file: Path,
+        progress_callback: ProgressCallback,
+    ) -> RenderResult:
+        if self.pipe is None:
+            raise RuntimeError("Predictor.setup() must run before predict()")
 
-        pv_path = f"/runpod-volume/{model_filename}"
-        baked_path = f"/deforum_storage/models/{model_filename}"
-        selected_path = None
-
-        print("[Init] Checking for local model file...")
-
-        if os.path.exists(pv_path):
-            selected_path = pv_path
-            print(f"[Init] Found model in PV: {pv_path}")
-        elif os.path.exists(baked_path):
-            selected_path = baked_path
-            print(f"[Init] Found model baked in image: {baked_path}")
-
-        if "deforum_pipe" not in models:
-            try:
-                if selected_path:
-                    models["deforum_pipe"] = DeforumAnimationPipeline.from_file(
-                        model_path=selected_path
-                    )
-                    print(
-                        f"[Init] Successfully loaded from local path: {selected_path}"
-                    )
-                else:
-                    print(
-                        f"[Init] No local model found, downloading from CivitAI "
-                        f"with id={model_id}..."
-                    )
-                    models["deforum_pipe"] = (
-                        DeforumAnimationPipeline.from_civitai(model_id=model_id)
-                    )
-                    print(
-                        f"[Init] Successfully downloaded and loaded model "
-                        f"{model_id} from CivitAI"
-                    )
-            except Exception as e:
-                print("[Init][ERROR] Model load failed!")
-                traceback.print_exc()
-                raise RuntimeError(
-                    f"Deforum model setup failed → {type(e).__name__}: {e}"
-                )
-        else:
-            print("[Init] Re-using existing loaded pipeline.")
-
-        self.pipe = models["deforum_pipe"]
-
-    def predict(self, settings_file: str, progress_callback: callable = None) -> str:
-        result = self.run_backend(settings_file, progress_callback)
-        video_path = result.get("video_path")
-        if not video_path:
-            raise RuntimeError(f"Deforum failed, no video_path in result: {result}")
-        return video_path
-
-    def run_backend(self, settings_file: str, progress_callback: callable = None) -> dict:
-        if not os.path.exists(settings_file):
-            raise FileNotFoundError(f"Settings file '{settings_file}' not found.")
-
-        with open(settings_file, "r") as f:
-            params = json.load(f)
-
-        params["settings_file"] = settings_file
+        params: dict[str, Any] = json.loads(settings_file.read_text(encoding="utf-8"))
+        params["settings_file"] = str(settings_file)
+        params["animation_prompts"] = prompts_by_keyframe(params)
+        params["timestring"] = (
+            params.get("resume_from_timestring") and params.get("resume_timestring")
+        ) or time.strftime("%Y%m%d%H%M%S")
         self.pipe.generator.optimize = params.get("optimize", True)
 
-        prom = params.get("prompts", {})
-        if isinstance(prom, str):
-            lines = [ln for ln in prom.splitlines() if ln.strip()]
-            keys_raw = params.get("keyframes", "0")
-            keys = [k for k in str(keys_raw).splitlines() if k.strip()]
-            params["animation_prompts"] = dict(zip(keys, lines))
-        else:
-            params["animation_prompts"] = prom
-
-        ts = time.strftime("%Y%m%d%H%M%S")
-        params["timestring"] = (
-            (params.get("resume_from_timestring") and params.get("resume_timestring"))
-            or ts
+        print(f"[Run] Starting pipeline with timestring={params['timestring']}")
+        animation = self.pipe(
+            callback=frame_callback(params, progress_callback), **params
         )
 
-        print(f"[Run] Starting pipeline with timestring={params['timestring']}")
-
-        # ---- Preview settings ----
-        PREVIEW_MAX_SIDE = int(params.get("preview_max_side", 512))
-        PREVIEW_JPEG_QUALITY = int(params.get("preview_jpeg_quality", 85))
-
-        def _encode_preview_base64(image):
-            """
-            Returns base64(JPEG) string or None.
-            Supports PIL images and numpy arrays (OpenCV).
-            """
-            try:
-                import base64
-                from io import BytesIO
-
-                import numpy as np
-
-                # PIL-like
-                if hasattr(image, "save"):
-                    preview_img = image.copy()
-                    preview_img.thumbnail((PREVIEW_MAX_SIDE, PREVIEW_MAX_SIDE))
-                    buffered = BytesIO()
-                    preview_img.save(
-                        buffered,
-                        format="JPEG",
-                        quality=PREVIEW_JPEG_QUALITY,
-                    )
-                    return base64.b64encode(buffered.getvalue()).decode("utf-8")
-
-                # ndarray (H,W,C) or (H,W)
-                if isinstance(image, np.ndarray):
-                    import cv2
-
-                    h, w = image.shape[:2]
-                    if h == 0 or w == 0:
-                        return None
-
-                    scale = PREVIEW_MAX_SIDE / max(h, w)
-                    new_w = max(1, int(round(w * scale)))
-                    new_h = max(1, int(round(h * scale)))
-
-                    preview_img = cv2.resize(
-                        image,
-                        (new_w, new_h),
-                        interpolation=cv2.INTER_AREA
-                        if scale < 1.0
-                        else cv2.INTER_LINEAR,
-                    )
-
-                    # If it's RGB, convert to BGR for OpenCV JPEG encoder
-                    if (
-                        len(preview_img.shape) == 3
-                        and preview_img.shape[2] == 3
-                        and preview_img.dtype == np.uint8
-                    ):
-                        preview_img = cv2.cvtColor(preview_img, cv2.COLOR_RGB2BGR)
-
-                    ok, buffer = cv2.imencode(
-                        ".jpg",
-                        preview_img,
-                        [cv2.IMWRITE_JPEG_QUALITY, PREVIEW_JPEG_QUALITY],
-                    )
-                    if not ok:
-                        return None
-
-                    return base64.b64encode(buffer.tobytes()).decode("utf-8")
-
-                return None
-            except Exception as e:
-                print(f"[Run][Warning] Preview generation failed: {e}")
-                return None
-
-        def deforum_callback(data):
-            if not progress_callback:
-                return
-
-            frame_idx = data.get("frame_idx")
-            image = data.get("image") or data.get("img")
-            max_frames = params.get("max_frames", 100)
-
-            if frame_idx is None:
-                return
-
-            percent = round((frame_idx / max_frames) * 100, 1)
-
-            preview_base64 = None
-            if image is not None:
-                preview_base64 = _encode_preview_base64(image)
-
-            if preview_base64:
-                progress_callback(percent, preview_base64)
-            else:
-                progress_callback(percent)
-
-        animation = self.pipe(callback=deforum_callback, **params)
-
-        result = {
-            "status": "Ready",
-            "timestring": animation.timestring,
-            "resume_path": animation.outdir,
-            "resume_from": getattr(animation, "max_frames", None),
-            "video_path": getattr(animation, "video_path", None),
-        }
-        print(f"[Run] Pipeline finished, video_path={result['video_path']}")
-        return result
+        video_path = getattr(animation, "video_path", None)
+        if not video_path:
+            raise RuntimeError("Deforum finished without producing a video")
+        print(f"[Run] Pipeline finished, video_path={video_path}")
+        return RenderResult(
+            video_path=Path(video_path), frames_dir=frames_dir_of(animation)
+        )
