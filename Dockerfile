@@ -32,9 +32,9 @@ ADD --link --checksum=sha256:f0c8314674a6ba97787584fb04d59df9c6051ad5b735c89704f
     https://github.com/dajes/frame-interpolation-pytorch/releases/download/v1.0.0/film_net_fp16.pt \
     /deforum_storage/models/other/film_net_fp16.pt
 
-ADD --link --checksum=sha256:008646e761f0e67cb77f0c6c44cfe3c3e5a05d9d9465311b9681ca650ce030db \
-    https://github.com/vladmandic/rife/raw/be08f038de34659679eb0b5994888f610dc28ab2/model/flownet-v46.pkl \
-    /deforum_storage/rife/flownet-v46.pkl
+ADD --link --checksum=sha256:e55fd00f3cc184e3c65961f4bb827a9da022e78eed36b055242c0ac30000d533 \
+    https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife49.pth \
+    /deforum_storage/models/other/vfi_rife/rife49.pth
 
 ADD --link --checksum=sha256:ff5fadd56d26b40647388883af1547351ea17868b765c05b27231e72dd16a322 \
     https://download.pytorch.org/models/raft_large_C_T_SKHT_V2-ff5fadd5.pth \

@@ -70,7 +70,7 @@ docker run --rm --gpus all --env-file r2.env deforum-worker:dev \
 | --- | --- |
 | SDXL checkpoint (Protovision XL) | `/deforum_storage/models` |
 | Depth models: Midas-3-Hybrid, AdaBins; FILM interpolation | `/deforum_storage/models/other` |
-| RIFE v4.6 interpolation | `/deforum_storage/rife` |
+| RIFE interpolation (`rife49.pth`, used by the `RIFE v4.6` engine) | `/deforum_storage/models/other/vfi_rife` |
 | RAFT optical flow, EfficientNet weights for AdaBins | `/deforum_storage/torch/hub/checkpoints` |
 | EfficientNet code for AdaBins | `/deforum_storage/torch/hub` |
 | LoRAs | `/deforum_storage/models/loras` |
